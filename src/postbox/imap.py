@@ -295,6 +295,10 @@ class Mailbox:
 
     def select(self, client: Client, folder: str, *, write: bool = False) -> int:
         info = client.select_folder(folder, readonly=not write)
+        if write and b"READ-ONLY" in info:
+            raise MailError(
+                "The IMAP provider opened this folder read-only. Check folder permissions."
+            )
         uid_validity = info.get(b"UIDVALIDITY")
         if not isinstance(uid_validity, int) or not 1 <= uid_validity < 2**32:
             raise MailError("The IMAP server did not provide a valid UIDVALIDITY for this folder.")
@@ -338,7 +342,7 @@ class Mailbox:
                 if uid not in rows:  # message moved concurrently
                     continue
                 row = rows[uid]
-                header = mime.parse(wire_section(row, HEADER_FIELD), headers_only=True)
+                header = mime.parse(wire_section(row, HEADER_FIELD)[:8192], headers_only=True)
                 ref = MessageRef(folder=folder, uid_validity=validity, uid=uid)
                 summary = mime.summary(
                     header,
@@ -397,11 +401,15 @@ class Mailbox:
             for folder in listing.folders
             if not ({a.casefold() for a in folder.attributes} & {r"\noselect", r"\nonexistent"})
         )
-        folders = list(dict.fromkeys(name for name in names if name is not None))
+        folders: dict[str, str] = {}
+        for name in names:
+            if name is not None:
+                canonical = "INBOX" if self.same_folder(name, "INBOX") else name
+                folders.setdefault(canonical, name)
         clipped = listing.truncated or len(folders) > self.cfg.thread_max_folders
         entries: list[ThreadEntry] = []
         scanned: list[str] = []
-        for folder in folders[: self.cfg.thread_max_folders]:
+        for folder in list(folders.values())[: self.cfg.thread_max_folders]:
             if monotonic() >= deadline:
                 clipped = True
                 break
@@ -496,7 +504,13 @@ class Mailbox:
         self.require_scoped_expunge(client)
         self.select_ref(client, ref, write=True)
         self.row(client, ref)
-        self.expunge_one(client, ref)
+        try:
+            self.expunge_one(client, ref)
+        except (OSError, IMAPClientError):
+            raise MailError(
+                "Permanent removal was not confirmed. The message may be marked deleted. "
+                "Check the folder before retrying."
+            ) from None
         return Change(status="deleted", message=ref)
 
     @staticmethod

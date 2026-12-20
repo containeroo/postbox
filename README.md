@@ -9,6 +9,7 @@ The [official MCP Python SDK](https://py.sdk.modelcontextprotocol.io/) handles M
 | `list_folders`, `list_mailbox_status` | Discover folders and special-use roles; get message and unread counts for a folder. |
 | `list_emails`, `search_emails` | Page through compact metadata, newest UID first; filter server-side by sender, recipient, subject, text, arrival date or read state. |
 | `get_email`, `get_thread`, `get_attachment` | Read without marking as seen; optionally request HTML, related messages or small attachments as base64. |
+| `download_pdf_attachment` | Offer the original PDF, up to 512 KiB, through an in-chat card on compatible MCP clients. |
 | `mark_email`, `move_email`, `delete_email` | Set read and flagged state, move to a folder, or move to Trash. |
 | `send_email`, `reply_email` | Submit from the configured identity, optionally save a Sent copy, and preserve reply threading. |
 | `create_draft`, `update_draft`, `delete_draft` | Append a draft, save a replacement before removing the original, or move a draft to Trash. |
@@ -46,7 +47,7 @@ For a typical Mailcow setup, point both hosts at the TLS certificate hostname (f
 | `SENT_FOLDER`, `DRAFTS_FOLDER`, `TRASH_FOLDER`, `ARCHIVE_FOLDER` | Exact overrides. Otherwise Postbox prefers IMAP special-use attributes, then common English names. |
 | `APPEND_SENT` | `true`. With this enabled, a usable Sent folder must be found before submission. |
 | `MAIL_TIMEOUT`, `MAIL_CONCURRENCY` | 10 seconds per mail socket operation and four active tool calls by default. Writes are serialized within one Postbox process. |
-| `MAX_MESSAGE_BYTES`, `MAX_OUTGOING_BYTES`, `MAX_ATTACHMENT_BYTES`, `MAX_BODY_CHARS` | Defaults: 10 MiB incoming raw MIME, 2 MiB outgoing MIME, 128 KiB decoded inline attachment, and 32,000 characters per returned body variant. |
+| `MAX_MESSAGE_BYTES`, `MAX_OUTGOING_BYTES`, `MAX_ATTACHMENT_BYTES`, `MAX_BODY_CHARS` | Defaults: 10 MiB incoming raw MIME, 2 MiB outgoing MIME, 128 KiB decoded inline attachment, and 32,000 characters per returned body variant. The SDK also limits HTTP request bodies to 64 KiB in read-only mode and 4 MiB in write mode. |
 | `THREAD_SCAN_PER_FOLDER`, `THREAD_MAX_FOLDERS` | Defaults: 100 newest UIDs per folder, up to six folders. Threads can be incomplete. |
 
 For Docker secrets, remove the corresponding environment entries from `.env` and run
@@ -105,4 +106,4 @@ Run `codex mcp list` to check registration and `/mcp` in Codex to inspect active
 - If SMTP returns `delivery_unknown`, verify the provider's submission logs or ask the recipient before trying again. Postbox sends once per call and keeps no cross-request deduplication record. If SMTP accepts but the Sent copy fails, do not resend. If only some recipients were accepted, retry only the refused addresses when appropriate.
 - Read-only mode still gives authorized clients access to sensitive mail. The ChatGPT tunnel is optional; see [the deployment guide](docs/secure-mcp-tunnel.md) for permissions and data boundaries.
 
-For development, run `uv run ruff format --check`, `uv run ruff check`, `uv run mypy` and `uv run pytest -q`. Tests use synthetic mail and local TLS fixtures. GitHub Actions checks the lockfile and builds Linux amd64 and arm64 images. A matching `vX.Y.Z` tag triggers publication as `ghcr.io/containeroo/postbox:X.Y.Z`; authenticate to GHCR with a package reader credential for private pulls.
+For development, run `uv run ruff format --check`, `uv run ruff check`, `uv run mypy` and `uv run pytest -q`. Tests use synthetic mail and local TLS fixtures. GitHub Actions verifies Python 3.13 through 3.15, audits locked runtime dependencies, and smoke-tests the packaged HTTP app before publishing. A matching `vX.Y.Z` tag builds and publishes Linux amd64 and arm64 images as `ghcr.io/containeroo/postbox:X.Y.Z`.

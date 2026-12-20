@@ -6,7 +6,7 @@ from collections.abc import Awaitable
 from datetime import date
 from hmac import compare_digest
 from importlib.metadata import version
-from typing import Any
+from typing import Annotated, Any
 
 import uvicorn
 from mcp.server import MCPServer
@@ -20,8 +20,15 @@ from pydantic import AnyHttpUrl, ValidationError
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import mime
+from .attachment_download import (
+    PDF_DOWNLOAD_URI,
+    PdfDownload,
+    pdf_download_result,
+    pdf_download_view,
+)
 from .audit import HttpAudit, McpAudit
 from .config import Settings, load_settings
 from .errors import MailError
@@ -101,6 +108,24 @@ class BearerVerifier:
         if len(token) > 256 or not compare_digest(token.encode("utf-8"), self._token):
             return None
         return AccessToken(token=token, client_id="postbox-operator", scopes=[])
+
+
+class PrivateMcpResponses:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["path"] != "/mcp":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_private(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = [(k, v) for k, v in message.get("headers", []) if k != b"cache-control"]
+                message["headers"] = [*headers, (b"cache-control", b"no-store")]
+            await send(message)
+
+        await self.app(scope, receive, send_private)
 
 
 async def tool_result[T](awaitable: Awaitable[T]) -> T:
@@ -219,11 +244,26 @@ def create_server(cfg: Settings, service: MailService | None = None) -> MCPServe
 
     @mcp.tool(annotations=READ)
     async def get_attachment(message: MessageRef, attachment_id: AttachmentId) -> AttachmentContent:
-        """Return bounded base64 or only metadata if the attachment exceeds the inline limit."""
+        """Return bounded base64 or metadata. For an original PDF, use download_pdf_attachment."""
 
         def read(client: Client) -> AttachmentContent:
             parsed, _flags = box.message(client, message)
             return mime.get_attachment(parsed, attachment_id, cfg)
+
+        return await tool_result(service.imap(read))
+
+    mcp.resource(PDF_DOWNLOAD_URI, mime_type="text/html;profile=mcp-app")(pdf_download_view)
+
+    @mcp.tool(annotations=READ, meta={"ui": {"resourceUri": PDF_DOWNLOAD_URI}})
+    async def download_pdf_attachment(
+        message: MessageRef, attachment_id: AttachmentId
+    ) -> Annotated[CallToolResult, PdfDownload]:
+        """Offer the original PDF as a download inside the conversation in compatible hosts."""
+
+        def read(client: Client) -> CallToolResult:
+            parsed, _flags = box.message(client, message)
+            attachment, data = mime.find_attachment(parsed, attachment_id, cfg)
+            return pdf_download_result(attachment, data)
 
         return await tool_result(service.imap(read))
 
@@ -376,7 +416,9 @@ def create_server(cfg: Settings, service: MailService | None = None) -> MCPServe
     return mcp
 
 
-def http_app(cfg: Settings, mcp: MCPServer[None]) -> Starlette:
+def http_app(cfg: Settings, service: MailService | None = None) -> Starlette:
+    if cfg.mcp_transport != "http":
+        raise ValueError("Use HTTP transport settings to start an authenticated HTTP listener.")
     hosts = ["127.0.0.1:*", "127.0.0.1", "localhost:*", "localhost", "[::1]:*", "[::1]"]
     if cfg.mcp_allowed_hosts:
         hosts.extend(host.strip() for host in cfg.mcp_allowed_hosts.split(","))
@@ -387,16 +429,18 @@ def http_app(cfg: Settings, mcp: MCPServer[None]) -> Starlette:
         raise ValueError(
             "MCP_ALLOWED_HOSTS must contain comma-separated hostnames with optional ports."
         )
-    app = mcp.streamable_http_app(
+    app = create_server(cfg, service).streamable_http_app(
         host=cfg.mcp_host,
         stateless_http=True,
         json_response=True,
+        max_request_body_size=64 * 1024 if cfg.mcp_read_only else 4 * 1024 * 1024,
         transport_security=TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
             allowed_hosts=hosts,
             allowed_origins=[],
         ),
     )
+    app.add_middleware(PrivateMcpResponses)
     if cfg.mcp_audit_log:
         app.add_middleware(HttpAudit)
     return app
@@ -422,12 +466,11 @@ def main() -> None:
     if not cfg.mail_verify_tls:
         log.warning("Mail TLS verification is disabled. Use this setting only in development.")
     try:
-        mcp = create_server(cfg)
         if cfg.mcp_transport == "stdio":
-            mcp.run(transport="stdio")
+            create_server(cfg).run(transport="stdio")
         else:
             uvicorn.run(
-                http_app(cfg, mcp),
+                http_app(cfg),
                 host=cfg.mcp_host,
                 port=cfg.mcp_port,
                 access_log=False,

@@ -11,6 +11,7 @@ from email.headerregistry import Address
 from email.message import EmailMessage, MIMEPart
 from email.parser import BytesParser
 from email.utils import format_datetime, getaddresses, make_msgid, parsedate_to_datetime
+from itertools import islice
 
 from .config import Settings, mailbox_address
 from .errors import MailError
@@ -37,7 +38,7 @@ def parse(raw: bytes, *, headers_only: bool = False) -> EmailMessage:
 
 
 def contacts(message: EmailMessage, *fields: str) -> list[Contact]:
-    values = [str(value)[:8192] for field in fields for value in message.get_all(field, [])[:20]]
+    values = [str(value) for field in fields for value in limited_headers(message, field, 20)]
     return [
         Contact(name=name[:200], address=address[:254])
         for name, address in getaddresses(values, strict=False)[:50]
@@ -45,11 +46,17 @@ def contacts(message: EmailMessage, *fields: str) -> list[Contact]:
     ]
 
 
+def limited_headers(message: EmailMessage, field: str, limit: int) -> Iterator[str]:
+    values = (value for name, value in message.raw_items() if name.casefold() == field.casefold())
+    for value in islice(values, limit):
+        yield str(policy.default.header_fetch_parse(field, value[:8192]))
+
+
 def message_ids(message: EmailMessage, field: str) -> list[str]:
     ids = (
         match
-        for value in message.get_all(field, [])[:10]
-        for match in MSG_ID.findall(str(value)[:8192])
+        for value in limited_headers(message, field, 10)
+        for match in MSG_ID.findall(value)
         if len(match) <= 254
     )
     return list(dict.fromkeys(ids))[:40]
@@ -118,18 +125,20 @@ def attachment_meta(part: MIMEPart, number: int, data: bytes, cfg: Settings) -> 
     )
 
 
-def get_attachment(message: EmailMessage, number: int, cfg: Settings) -> AttachmentContent:
+def find_attachment(message: EmailMessage, number: int, cfg: Settings) -> tuple[Attachment, bytes]:
     for index, part in enumerate(attachment_parts(message), 1):
         if index == number:
             data = attachment_data(part)
-            meta = attachment_meta(part, index, data, cfg)
-            return AttachmentContent(
-                **meta.model_dump(),
-                content_base64=base64.b64encode(data).decode("ascii")
-                if meta.inline_available
-                else None,
-            )
+            return attachment_meta(part, index, data, cfg), data
     raise MailError("Attachment not found. Use get_email to list valid attachment IDs.")
+
+
+def get_attachment(message: EmailMessage, number: int, cfg: Settings) -> AttachmentContent:
+    meta, data = find_attachment(message, number, cfg)
+    return AttachmentContent(
+        **meta.model_dump(),
+        content_base64=base64.b64encode(data).decode("ascii") if meta.inline_available else None,
+    )
 
 
 def extract_body(message: EmailMessage, kind: str, limit: int) -> tuple[str | None, bool]:
@@ -152,16 +161,16 @@ def detail(
     headers: dict[str, list[str]] = {}
     headers_truncated = False
     budget = 8192
-    for key, value in message.items():
-        key = key.lower()[:128]
-        decoded = str(value)
+    for name, value in message.raw_items():
+        key = name.lower()[:128]
         if budget <= len(key):
             headers_truncated = True
             break
+        decoded = str(policy.default.header_fetch_parse(name, value[:8192]))
         clipped = decoded[: min(2048, budget - len(key))]
         headers.setdefault(key, []).append(clipped)
         budget -= len(key) + len(clipped)
-        headers_truncated |= clipped != decoded
+        headers_truncated |= len(value) > 8192 or clipped != decoded
 
     attachments: list[Attachment] = []
     truncated = False
@@ -211,9 +220,13 @@ def reply_recipients(
                 continue
 
     seen = {identity.casefold()}
-    author = list(valid(("Reply-To",))) or list(valid(("From",)))
+    senders = list(valid(("From",)))
+    author = list(valid(("Reply-To",))) or senders
     to = unique_addresses(author, seen)
-    if reply_all or not to:
+    from_mailbox = len(senders) == 1 and senders[0].casefold() == identity.casefold()
+    if not to and not from_mailbox:
+        raise MailError("No valid reply author was found. Check From and Reply-To.")
+    if reply_all or from_mailbox and not to:
         to.extend(unique_addresses(valid(("To",)), seen))
     cc = unique_addresses(valid(("Cc",)), seen) if reply_all else []
     if not to and cc:

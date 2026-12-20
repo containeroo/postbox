@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python: ['3.13', '3.14']
+        python: ['3.13', '3.14', '3.15']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,7 +35,7 @@ jobs:
       - run: uv run --no-sync mypy
       - run: uv run --no-sync pytest -q
       - name: Audit locked runtime dependencies
-        if: matrix.python == '3.13'
+        if: matrix.python == '3.15'
         run: |
           uv export --locked --no-dev --no-emit-project --format requirements.txt -o "$RUNNER_TEMP/postbox-requirements.txt" --quiet
           uv run --no-sync pip-audit --require-hashes --disable-pip -r "$RUNNER_TEMP/postbox-requirements.txt"
@@ -56,9 +56,25 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: false
 
+  container-smoke:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: postbox:ci
+      - name: Smoke-test the packaged HTTP app
+        run: python scripts/smoke-image.py postbox:ci
+
   publish:
     if: github.ref_type == 'tag'
-    needs: verify
+    needs: [verify, container-smoke]
     runs-on: ubuntu-latest
     permissions:
       contents: read

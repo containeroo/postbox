@@ -2,6 +2,9 @@ import asyncio
 import re
 import ssl
 import sys
+from base64 import b64decode
+from email import policy
+from email.message import EmailMessage
 
 import pytest
 import trustme
@@ -28,6 +31,7 @@ READ = {
     "get_email",
     "get_thread",
     "get_attachment",
+    "download_pdf_attachment",
 }
 WRITE = {
     "mark_email",
@@ -107,9 +111,7 @@ def test_http_auth_and_legacy_mcp_session(settings_factory, fake_imap):
             "clientInfo": {"name": "test", "version": "1.0"},
         },
     }
-    with TestClient(
-        http_app(cfg, create_server(cfg, service)), base_url="http://localhost"
-    ) as http:
+    with TestClient(http_app(cfg, service), base_url="http://localhost") as http:
         assert http.get("/healthz").json() == {"status": "ok"}
         assert http.post("/mcp", json=initialize, headers=headers).status_code == 401
         wrong = headers | {"Authorization": "Bearer wrong"}
@@ -143,9 +145,141 @@ def test_http_auth_and_legacy_mcp_session(settings_factory, fake_imap):
         assert result.json()["result"]["structuredContent"]["uid_validity"] == 55
 
 
+def synthetic_pdf(size):
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> >>",
+    ]
+    pdf = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for number, obj in enumerate(objects, 1):
+        offsets.append(len(pdf))
+        pdf.extend(f"{number} 0 obj\n".encode() + obj + b"\nendobj\n")
+    xref = len(pdf)
+    pdf.extend(b"xref\n0 4\n0000000000 65535 f \n")
+    for offset in offsets:
+        pdf.extend(f"{offset:010d} 00000 n \n".encode())
+    pdf.extend(b"trailer\n<< /Size 4 /Root 1 0 R >>\n")
+    trailer = f"startxref\n{xref}\n%%EOF\n".encode()
+    # Pad with valid PDF comment lines without moving the xref or its entries.
+    padding = size - len(pdf) - len(trailer)
+    lines, remainder = divmod(padding, 80)
+    pdf.extend((b"%" + b"x" * 78 + b"\n") * lines)
+    if remainder:
+        pdf.extend(b" " * (remainder - 1) + b"\n")
+    return bytes(pdf) + trailer
+
+
+def pdf_mail(data, *, subtype="pdf"):
+    msg = EmailMessage(policy=policy.SMTP)
+    msg.set_content("Synthetic attachment test.")
+    msg.add_attachment(data, maintype="application", subtype=subtype, filename="../../Example.pdf")
+    return msg.as_bytes()
+
+
+def test_http_read_only_recovers_original_pdf(settings_factory, fake_imap, ref):
+    cfg = settings_factory(
+        mcp_transport="http", mcp_auth_token=SecretStr(TOKEN), mcp_read_only=True
+    )
+    pdf = synthetic_pdf(304_847)
+    assert len(pdf) == 304_847
+    fake_imap.mail[ref.folder][ref.uid] = pdf_mail(pdf)
+    service = MailService(cfg, Mailbox(cfg, factory=lambda *a, **kw: fake_imap))
+    arguments = {"message": ref.model_dump(), "attachment_id": 1}
+    params = {"name": "download_pdf_attachment", "arguments": arguments}
+    headers = {"Accept": "application/json, text/event-stream"}
+    uri = "ui://postbox/pdf-download.html"
+
+    with TestClient(http_app(cfg, service), base_url="http://localhost") as http:
+
+        def rpc(method, params, headers):
+            return http.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+                headers=headers,
+            )
+
+        assert rpc("tools/call", params, headers).status_code == 401
+        assert rpc("resources/read", {"uri": uri}, headers).status_code == 401
+        assert not fake_imap.calls
+
+        auth = headers | {"Authorization": f"Bearer {TOKEN}"}
+        initialize = rpc(
+            "initialize",
+            {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "synthetic test", "version": "1.0"},
+            },
+            auth,
+        )
+        auth["MCP-Protocol-Version"] = initialize.json()["result"]["protocolVersion"]
+        tools = rpc("tools/list", {}, auth).json()["result"]["tools"]
+        download = next(tool for tool in tools if tool["name"] == "download_pdf_attachment")
+        assert download["annotations"]["readOnlyHint"] is True
+        assert download["_meta"]["ui"]["resourceUri"] == uri
+        view = rpc("resources/read", {"uri": uri}, auth).json()["result"]["contents"][0]
+        assert view["mimeType"] == "text/html;profile=mcp-app"
+        assert "Download original PDF" in view["text"]
+
+        detail = rpc(
+            "tools/call", {"name": "get_email", "arguments": {"message": ref.model_dump()}}, auth
+        ).json()["result"]["structuredContent"]
+        legacy = rpc("tools/call", {"name": "get_attachment", "arguments": arguments}, auth).json()[
+            "result"
+        ]["structuredContent"]
+        assert detail["attachments"][0]["size_bytes"] == len(pdf)
+        assert legacy["inline_available"] is False and legacy["content_base64"] is None
+
+        response = rpc("tools/call", params, auth)
+        assert response.status_code == 200 and len(response.content) < 420_000
+        assert response.headers["Cache-Control"] == "no-store"
+        result = response.json()["result"]
+        assert result["structuredContent"] == {"size_bytes": len(pdf), "filename": "Example.pdf"}
+        attachment = result["_meta"]["postbox/pdf"]
+        assert attachment["type"] == "resource"
+        assert attachment["resource"]["uri"] == "postbox://attachment/Example.pdf"
+        assert attachment["resource"]["mimeType"] == "application/pdf"
+        blob = attachment["resource"]["blob"]
+        assert b64decode(blob, validate=True) == pdf
+        assert all(blob not in block["text"] for block in result["content"])
+        assert ("select", "INBOX", True) in fake_imap.calls
+        assert any(
+            call[0] == "fetch" and call[2][0].startswith("BODY.PEEK[]") for call in fake_imap.calls
+        )
+        assert {call[0] for call in fake_imap.calls} <= {"login", "select", "fetch", "shutdown"}
+
+
+@pytest.mark.parametrize(
+    ("subtype", "data", "stale", "expected"),
+    [
+        ("pdf", synthetic_pdf(512 * 1024 + 1), False, "512 KiB"),
+        ("octet-stream", b"%PDF-1.4", False, "application/pdf"),
+        ("pdf", b"<script>invalid PDF</script>", False, "PDF header"),
+        ("pdf", b"%PDF-1.4", True, "UIDVALIDITY"),
+    ],
+)
+async def test_pdf_download_rejects_unsafe_or_stale_attachments(
+    cfg, fake_imap, ref, subtype, data, stale, expected
+):
+    fake_imap.mail[ref.folder][ref.uid] = pdf_mail(data, subtype=subtype)
+    if stale:
+        fake_imap.validity += 1
+    service = MailService(cfg, Mailbox(cfg, factory=lambda *a, **kw: fake_imap))
+    async with Client(create_server(cfg, service)) as client:
+        result = await client.call_tool(
+            "download_pdf_attachment", {"message": ref.model_dump(), "attachment_id": 1}
+        )
+    assert result.is_error and expected in result.content[0].text
+    assert "postbox/pdf" not in (result.meta or {})
+
+
 def test_http_requires_token_and_secret_files(settings_factory, tmp_path, monkeypatch):
     with pytest.raises(ValidationError, match="MCP_AUTH_TOKEN"):
         settings_factory(mcp_transport="http")
+    with pytest.raises(ValueError, match="authenticated HTTP listener"):
+        http_app(settings_factory(mcp_transport="stdio"))
     (tmp_path / "IMAP_PASSWORD").write_text("secret-file-pass\n")
     (tmp_path / "MCP_AUTH_TOKEN").write_text(f"{TOKEN}\n")
     monkeypatch.setenv("IMAP_HOST", "localhost")
@@ -155,6 +289,23 @@ def test_http_requires_token_and_secret_files(settings_factory, tmp_path, monkey
     assert settings.imap_password.get_secret_value() == "secret-file-pass"
     assert settings.mcp_auth_token.get_secret_value() == TOKEN
     assert "secret-file-pass" not in repr(settings)
+
+
+def test_read_only_http_rejects_oversized_body(settings_factory, fake_imap):
+    cfg = settings_factory(
+        mcp_transport="http", mcp_auth_token=SecretStr(TOKEN), mcp_read_only=True
+    )
+    service = MailService(cfg, Mailbox(cfg, factory=lambda *a, **kw: fake_imap))
+    headers = {
+        "Accept": "application/json, text/event-stream",
+        "Authorization": f"Bearer {TOKEN}",
+        "Content-Type": "application/json",
+    }
+    with TestClient(http_app(cfg, service), base_url="http://localhost") as http:
+        body = [b" " * (40 * 1024)] * 2
+        assert http.post("/mcp", content=b"".join(body), headers=headers).status_code == 413
+        assert http.post("/mcp", content=iter(body), headers=headers).status_code == 413
+    assert not fake_imap.calls
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -167,9 +318,7 @@ def test_request_audit_metadata_only(settings_factory, fake_imap, caplog, enable
     auth = headers | {"Authorization": f"Bearer {TOKEN}"}
     private = "private-input\nforged-audit-event"
     caplog.set_level("INFO", logger="postbox.audit")
-    with TestClient(
-        http_app(cfg, create_server(cfg, service)), base_url="http://localhost"
-    ) as http:
+    with TestClient(http_app(cfg, service), base_url="http://localhost") as http:
         assert http.get("/healthz").status_code == 200
         assert http.get("/private-path").status_code == 404
         assert http.post("/mcp", headers=headers).status_code == 401

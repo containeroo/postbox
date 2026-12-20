@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Postbox PDF</title>
+<style>
+  :root { color-scheme: light dark; font: 1rem system-ui, sans-serif; }
+  body { margin: 0; padding: 0.75rem; overflow-wrap: anywhere; }
+  p { margin: 0 0 0.5rem; }
+  button { font: inherit; padding: 0.45rem 0.75rem; margin: 0 0.25rem 0.5rem 0; }
+</style>
+<p id="filename" dir="auto"></p>
+<button type="button" id="download" hidden>Download original PDF</button>
+<button type="button" id="attach" hidden>Add PDF to your draft reply</button>
+<p id="status" role="status">Waiting for the PDF from Postbox…</p>
+<script>
+  const filename = document.getElementById("filename");
+  const status = document.getElementById("status");
+  const download = document.getElementById("download");
+  const attach = document.getElementById("attach");
+  const host = window.parent;
+  const pending = new Map();
+  let nextId = 0;
+  let capabilities;
+  let pdf;
+
+  function notify(method, params) {
+    host.postMessage({ jsonrpc: "2.0", method, params }, "*");
+  }
+
+  function request(method, params) {
+    return new Promise((resolve, reject) => {
+      const id = ++nextId;
+      const timeout = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error("No response from host"));
+      }, 15000);
+      pending.set(id, { resolve, reject, timeout });
+      host.postMessage({ jsonrpc: "2.0", id, method, params }, "*");
+    });
+  }
+
+  function showResult(result) {
+    const attachment = result?._meta?.["postbox/pdf"];
+    const resource = attachment?.resource;
+    if (attachment?.type !== "resource" || resource?.mimeType !== "application/pdf"
+        || typeof resource.blob !== "string" || !result.structuredContent?.filename) {
+      pdf = undefined;
+      filename.textContent = "";
+      download.hidden = attach.hidden = true;
+      status.textContent = "Postbox did not provide a PDF for this result.";
+      return;
+    }
+    pdf = attachment;
+    filename.textContent = result.structuredContent.filename;
+    download.hidden = !capabilities.downloadFile;
+    attach.hidden = !(capabilities.experimental?.["openai/message"] && capabilities.message?.resource);
+    status.textContent = download.hidden && attach.hidden
+      ? "This chat does not support downloading or attaching the PDF."
+      : "";
+  }
+
+  window.addEventListener("message", ({ source, data }) => {
+    if (source !== host || data?.jsonrpc !== "2.0") return;
+    if (data.method === "ui/notifications/tool-result" && capabilities) {
+      showResult(data.params);
+    }
+    const response = pending.get(data.id);
+    if (!response) return;
+    pending.delete(data.id);
+    clearTimeout(response.timeout);
+    if (data.error || data.result?.isError) response.reject(new Error("Host declined the request"));
+    else response.resolve(data.result);
+  });
+
+  async function runAction(button, method, params, success, failure) {
+    if (!pdf || button.hidden || button.disabled) return;
+    button.disabled = true;
+    status.textContent = "";
+    try {
+      await request(method, params);
+      status.textContent = success;
+    } catch {
+      status.textContent = failure;
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  download.addEventListener("click", () => runAction(
+    download, "ui/download-file", { contents: [pdf] },
+    "Download requested.", "The host could not download the PDF."
+  ));
+
+  attach.addEventListener("click", () => runAction(
+    attach, "ui/message", {
+      role: "user",
+      content: [{ ...pdf, _meta: { "openai/title": filename.textContent } }],
+      _meta: { "openai/message": { target: "active", send: false } }
+    },
+    "PDF added to your draft reply.", "The host could not add the PDF to your draft reply."
+  ));
+
+  request("ui/initialize", {
+    protocolVersion: "2026-01-26",
+    appInfo: { name: "Postbox PDF", version: "1.0.0" },
+    appCapabilities: {}
+  }).then((result) => {
+    capabilities = result.hostCapabilities;
+    notify("ui/notifications/initialized", {});
+    const metadata = window.openai?.toolResponseMetadata?.mcp_tool_result;
+    if (metadata?._meta?.["postbox/pdf"]) showResult(metadata);
+    new ResizeObserver(() => notify("ui/notifications/size-changed", {
+      height: document.body.offsetHeight
+    })).observe(document.body);
+  }).catch(() => {
+    status.textContent = "The chat host could not open the Postbox download view.";
+  });
+</script>

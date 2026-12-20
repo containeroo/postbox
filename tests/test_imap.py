@@ -92,6 +92,20 @@ def test_thread_across_folders_transitively(cfg, fake_imap, ref):
     assert "Hierarchy" not in thread.folders_scanned
 
 
+def test_thread_does_not_scan_inbox_twice(cfg, fake_imap, ref):
+    fake_imap.mail["Inbox"] = fake_imap.mail["INBOX"]
+    thread = Mailbox(cfg).thread(fake_imap, ref.model_copy(update={"folder": "Inbox"}))
+    assert len(thread.emails) == 1
+    assert "Inbox" in thread.folders_scanned and "INBOX" not in thread.folders_scanned
+
+
+def test_rejects_write_when_imap_select_returns_read_only(cfg, fake_imap, ref, monkeypatch):
+    monkeypatch.setattr(fake_imap, "select_folder", lambda *a, **kw: {b"READ-ONLY": [b""]})
+    with pytest.raises(MailError, match="opened this folder read-only"):
+        Mailbox(cfg).mark(fake_imap, ref, unread=False, flagged=True)
+    assert not fake_imap.calls
+
+
 def test_move_falls_back_only_to_uid_expunge(cfg, fake_imap, ref):
     fake_imap.capabilities.clear()
     box = Mailbox(cfg)

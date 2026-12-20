@@ -72,6 +72,21 @@ def test_reply_to_sent_message_skips_self(cfg):
     )
 
 
+def test_reply_to_message_without_author_does_not_mail_to_header(cfg):
+    original = mime.parse(b"To: unrelated@example.test\r\n\r\nHello")
+    with pytest.raises(MailError, match="No valid reply author"):
+        mime.reply_recipients(original, cfg.mail_address, reply_all=False)
+    with pytest.raises(MailError, match="No valid reply author"):
+        mime.reply_recipients(original, cfg.mail_address, reply_all=True)
+
+
+def test_long_headers_are_clipped_before_decoding(cfg, ref):
+    raw = b"X-Test: " + b"x" * 32_000 + b"\r\n\r\nbody"
+    detail = mime.detail(mime.parse(raw), ref, [], cfg, include_html=False)
+    assert detail.headers_truncated
+    assert detail.headers == {"x-test": ["x" * 2048]}
+
+
 @pytest.mark.parametrize(
     "to", [["x@example.test\r\nBcc: y@example.test"], ["X <x@example.test>"], []]
 )
