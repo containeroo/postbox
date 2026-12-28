@@ -1,6 +1,6 @@
 [project]
 name = "postbox-mcp"
-version = "1.0.0"
+version = "1.0.1"
 description = "Private, single-mailbox MCP server for IMAP and SMTP"
 requires-python = ">=3.13"
 dependencies = [
